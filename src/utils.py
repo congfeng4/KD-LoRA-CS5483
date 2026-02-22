@@ -53,7 +53,7 @@ PEFT_FAMILY = [
     "olora",  # orthonormal lora
     "dora",  # weight decomposed lora
     "rslora",  # Rank stablized lora
-    "mrlora-rs-olora-lcoef"
+    "mrlora-lcoef"
 ]
 
 
