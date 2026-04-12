@@ -49,7 +49,7 @@ class MrLoraLayer(BaseTunerLayer):
         self.in_features = in_features
         self.out_features = out_features
 
-    def update_layer(self, adapter_name, mrlora_config):
+    def update_layer(self, adapter_name, mrlora_config: MrLoraConfig):
         if mrlora_config.total_rank <= 0:
             raise ValueError(f"`total_rank` should be a positive integer value but the value passed is {mrlora_config.total_rank}")
         if mrlora_config.total_rank % 2 != 0:
@@ -62,8 +62,8 @@ class MrLoraLayer(BaseTunerLayer):
         mrlora_A = nn.ModuleDict()
         mrlora_B = nn.ModuleDict()
         for r_str, r_int in zip(self.ranks_str, self.ranks_int):
-            mrlora_A[r_str] = nn.Linear(in_features=self.in_features, out_features=r_int, bias=mrlora_config.use_bias)
-            mrlora_B[r_str] = nn.Linear(in_features=r_int, out_features=self.out_features, bias=mrlora_config.use_bias)
+            mrlora_A[r_str] = nn.Linear(in_features=self.in_features, out_features=r_int, bias=False)
+            mrlora_B[r_str] = nn.Linear(in_features=r_int, out_features=self.out_features, bias=False)
 
         # print('mrlora_config.use_lcoef', mrlora_config.use_lcoef)
         self.mrlora_A.update(nn.ModuleDict(dict(default=mrlora_A)))
@@ -101,59 +101,12 @@ class MrLoraLayer(BaseTunerLayer):
 
         nn.init.ones_(self.mrlora_lambdas['default'])
 
-    @torch.no_grad()
-    def reset_mr_parameters_olora(self):
-        """
-        实现基于 OLoRA 思想的 SVD 能量切片初始化：
-        1. 对原始权重 W 进行 SVD 分解。
-        2. 按奇异值从高到低，将对应的正交基分配给 Rank 4, 2, 1 等矩阵。
-        """
-        mrlora_B, mrlora_A = self.mrlora_B['default'], self.mrlora_A['default']
-
-        # 1. 获取基础层的权重数据
-        # 获取 base_layer 权重 [out_features, in_features]
-        weight = self.get_base_layer().weight.data.float()
-
-        # 2. 执行 SVD 分解
-        # U: [out_features, K], S: [K], Vh: [K, in_features]
-        # 这里 K = min(out_features, in_features)
-        U, S, Vh = torch.linalg.svd(weight, full_matrices=False)
-
-        # 3. 按照你的计划进行“能量切片”分配
-        current_idx = 0
-        # TODO: W -= QR!!
-        for i, r_str in enumerate(self.ranks_str):
-            r_int = self.ranks_int[i]
-
-            # 在 SVD 结果中提取对应的分量
-            # 取出第 current_idx 到 current_idx + r_int 个奇异向量
-            u_slice = U[:, current_idx: current_idx + r_int]
-            s_slice = S[current_idx: current_idx + r_int]
-            vh_slice = Vh[current_idx: current_idx + r_int, :]
-
-            # 4. 初始化 A：分配右奇异向量 (正交基)
-            # mrlora_A 的形状通常是 [r, in_features]
-            mrlora_A[r_str].weight.data.copy_(vh_slice.to(mrlora_A[r_str].weight.dtype))
-
-            # 5. 初始化 B：分配左奇异向量并结合奇异值
-            # 理论上 AB = u_slice @ diag(s_slice) @ vh_slice
-            b_init = u_slice @ torch.diag(s_slice)
-
-            mrlora_B[r_str].weight.data.copy_(b_init.to(mrlora_B[r_str].weight.dtype))
-
-            # 索引递增，确保下一个分支拿到的是更小的奇异值对应的正交基
-            current_idx += r_int
-            self.get_base_layer().weight -= mrlora_B[r_str].weight @ mrlora_A[r_str].weight
-
-        # 显式清理大矩阵占用的内存
-        del U, S, Vh, weight
-
     def reset_mr_parameters_lora(self):
-        # print('reset_mr_parameters_lora')
-        for a in self.mrlora_A['default'].values():
-            nn.init.zeros_(a.weight)
-        for b in self.mrlora_B['default'].values():
-            nn.init.normal_(b.weight)
+        # XXX: Important!! B(A(x)), B <- 0, A <- N(0, 1)
+        for x in self.mrlora_A['default'].values():
+            nn.init.normal_(x.weight)
+        for x in self.mrlora_B['default'].values():
+            nn.init.zeros_(x.weight)
 
 
 class Linear(nn.Module, MrLoraLayer):
@@ -185,7 +138,7 @@ class Linear(nn.Module, MrLoraLayer):
             # List comprehension is still necessary for ModuleDict access,
             # but torch.stack moves the subsequent math to a vectorized kernel.
             rank_outputs = torch.stack([
-                mrlora_B[r_str](mrlora_A[r_str](x_dropped))
+                mrlora_B[r_str](mrlora_A[r_str](x_dropped)) # B(A(x))
                 for r_str in ranks_str
             ])  # Shape: [num_ranks, batch, seq, out_features]
 
